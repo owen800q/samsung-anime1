@@ -25,7 +25,8 @@ test('accept only canonical episode and media URLs', () => {
   assert.equal(episodeUrl('https://janime.cc/watch/505550/?ep=12'), 'https://anime1.me/505550012');
   for (const url of ['http://anime1.me/1', 'https://evil.test/1', 'https://anime1.me@evil.test/1', 'https://anime1.me/category/test', 'https://anime1.me:444/1', 'https://janime.cc/zh-tw/watch/505550', 'https://janime.cc/zh-tw/watch/505550?ep=SP', 'https://janime.cc.evil.test/watch/1?ep=1']) assert.throws(() => episodeUrl(url));
   assert.equal(mediaUrl('https://stream.janime.cc/stream/v/Xlv0w7kUDzq6-AUGENo_DQ'), 'https://stream.janime.cc/stream/v/Xlv0w7kUDzq6-AUGENo_DQ');
-  for (const url of ['https://evil.test/a/b.mp4','https://stream.janime.cc.evil.test/stream/v/a','https://stream.janime.cc/stream/v/a?x=1','http://stream.janime.cc/stream/v/a','https://janime.cc/stream/v/a','https://stream.janime.cc:8443/stream/v/a','https://stream.janime.cc/stream/v/a%20b']) assert.throws(() => mediaUrl(url));
+  assert.equal(mediaUrl('https://stream.107717.xyz/stream/625799/ep08.mp4'), 'https://stream.107717.xyz/stream/625799/ep08.mp4');
+  for (const url of ['https://evil.test/a/b.mp4','https://stream.janime.cc.evil.test/stream/v/a','https://stream.janime.cc/stream/v/a?x=1','http://stream.janime.cc/stream/v/a','https://janime.cc/stream/v/a','https://107717.xyz/stream/a.mp4','https://stream.janime.cc:8443/stream/v/a','https://stream.janime.cc/stream/v/a%20b']) assert.throws(() => mediaUrl(url));
 });
 
 test('reject invalid requests before making upstream calls', async t => {
@@ -161,6 +162,37 @@ test('a page that does not carry the requested series, or has no player data, is
   const changed = await call('/api/resolve', post({url:'https://anime1.me/42001'}));
   assert.equal(changed.status, 502);
   assert.match((await changed.json()).error, /無法解析/);
+});
+
+test('janime R2 MP4 host (stream.107717.xyz) is accepted and preferred over stream.janime.cc', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (input, init = {}) => {
+    const url = String(input);
+    seen.push(url);
+    assert.equal(init.redirect, 'manual');
+    if (url === 'https://janime.cc/zh-tw/watch/43') {
+      const props = {
+        animeId: [0, 43],
+        animeTitle: [0, 'R2 測試'],
+        episodes: [1, [[0, {
+          slug: [0, '8'], sort: [0, 8], type: [0, 'mp4'], url: [0, 'https://stream.janime.cc/stream/v/old'],
+          sources: [0, {
+            overseas: [1, [[0, { lang: [0, 'cht'], type: [0, 'mp4'], url: [0, 'https://stream.janime.cc/stream/v/old'] }]]],
+            r2: [1, [[0, { lang: [0, 'cht'], type: [0, 'mp4'], url: [0, 'https://stream.107717.xyz/stream/43/ep08.mp4'] }]]],
+          }],
+        }]]],
+      };
+      const attr = JSON.stringify(props).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+      return new Response(`<title>R2 測試</title><astro-island component-url="/_astro/EpisodePlayer.abc.js" props="${attr}"></astro-island>`);
+    }
+    assert.equal(url, 'https://stream.107717.xyz/stream/43/ep08.mp4');
+    return new Response(new Uint8Array([0, 0, 0, 24]), { headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' } });
+  });
+  const res = await call('/api/resolve', post({ url: 'https://anime1.me/43008' }));
+  assert.equal(res.status, 200);
+  const media = await call((await res.json()).media);
+  assert.equal(media.status, 200);
+  assert.deepEqual(seen, ['https://janime.cc/zh-tw/watch/43', 'https://stream.107717.xyz/stream/43/ep08.mp4']);
 });
 
 test('the packaged Samsung TV app (file:// origin, TV user agent) may call the API with CORS', async t => {

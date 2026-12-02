@@ -6,6 +6,7 @@ import * as store from '../lib/store.js';
 import * as remote from '../lib/remote.js';
 import { getSettings } from '../lib/settings.js';
 import { Danmaku } from '../lib/danmaku.js';
+import { getHls } from '../lib/hls.js';
 import { clock, episodeIdOf, errorMessage, formatTime, seriesTitleOf, shortLabel } from '../lib/format.js';
 import { setScreenSaver } from '../platform/tv.js';
 import { Icon } from '../components/Icon.jsx';
@@ -53,7 +54,11 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
   const [seekTarget, setSeekTarget] = useState(null);
   const [notice, setNotice] = useState('');
   const [dm, setDm] = useState(null);
-  const [reload, setReload] = useState({ n: 0, refresh: false });
+  const [reload, setReload] = useState({ n: 0, refresh: false, fallback: false, mirror: 0, notice: '' });
+  const hlsRef = useRef(null);
+  const failoverTried = useRef(false);
+  const resumeOverride = useRef(null);
+  const lastEpisode = useRef(String(startId));
   const osdTimer = useRef(0);
   const seekTimer = useRef(0);
   const seekRef = useRef(null);
@@ -122,37 +127,101 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
     return () => cancel.cancel();
   }, [seriesId]);
 
+  function destroyHls() {
+    if (hlsRef.current) {
+      try { hlsRef.current.destroy(); } catch (_) {}
+      hlsRef.current = null;
+    }
+  }
+  function tryFailover() {
+    const p = live.current.playback, v = video.current;
+    if (!p) return false;
+    const pos = v && isFinite(v.currentTime) && v.currentTime > 1 ? v.currentTime : null;
+    if (p.source !== 'anime1.in' && !failoverTried.current) {
+      failoverTried.current = true;
+      if (pos) resumeOverride.current = { position: pos, completed: false };
+      autoplayNext.current = true;
+      setReload(r => ({ n: r.n + 1, refresh: false, fallback: true, mirror: 0, notice: '原片源無法播放，正在自動切換至備用片源（Anime1.in）…' }));
+      return true;
+    }
+    if (p.source === 'anime1.in' && typeof p.mirror === 'number' && typeof p.mirrors === 'number' && p.mirror + 1 < p.mirrors) {
+      if (pos) resumeOverride.current = { position: pos, completed: false };
+      autoplayNext.current = true;
+      setReload(r => ({ n: r.n + 1, refresh: false, fallback: true, mirror: p.mirror + 1, notice: '目前分流無法播放，正在自動切換至其他分流…' }));
+      return true;
+    }
+    return false;
+  }
+
   // ---------- load an episode ----------
   useEffect(() => {
     const v = video.current;
     const cancel = new CancelToken();
+    const isNewEpisode = lastEpisode.current !== episodeId;
+    lastEpisode.current = episodeId;
+    const useFallback = !isNewEpisode && reload.fallback;
+    const useMirror = !isNewEpisode && reload.mirror > 0 ? reload.mirror : 0;
+    const loadNotice = !isNewEpisode ? reload.notice : '';
+    if (isNewEpisode || !useFallback) failoverTried.current = false;
     if (danmaku.current) danmaku.current.stop();
     saveProgress();
+    destroyHls();
     armed.current = false; pendingResume.current = null;
-    setPlayback(null); setStatus('loading'); setError(''); setSourceDown(false); setMessage('正在準備影片…'); setBuffering(false);
+    setPlayback(null); setStatus('loading'); setError(''); setSourceDown(false); setMessage(loadNotice || '正在準備影片…'); setBuffering(false);
     setTime({ current: 0, duration: 0, buffered: 0 }); setSeekTarget(null); seekRef.current = null;
     showOsd(true);
     try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {}
     const slow = setTimeout(() => { if (!cancel.cancelled) setMessage('原站回應較慢，仍在取得播放資料…'); }, 12000);
     const sync = store.refresh();
-    call('/api/resolve', { body: { url: 'https://anime1.me/' + episodeId, refresh: reload.refresh }, timeout: 65000, cancel, timeoutMessage: '取得播放資料逾時，請按「重新載入」重試。' }).then(async r => {
+    const reqBody = { url: 'https://anime1.me/' + episodeId, refresh: !isNewEpisode && reload.refresh };
+    if (useFallback) reqBody.fallback = true;
+    if (useMirror > 0) reqBody.mirror = useMirror;
+    call('/api/resolve', { body: reqBody, timeout: 65000, cancel, timeoutMessage: '取得播放資料逾時，請按「重新載入」重試。' }).then(async r => {
       if (!r.json) throw new Error('播放服務未能回應，請稍後重試。');
       if (!r.ok) throw Object.assign(new Error(r.data.error || '未能準備影片。'), { sourceDown: r.data.sourceDown === true });
       const data = r.data;
-      if (!/^\/api\/media\?id=\d{1,10}$/.test(data.media) || typeof data.title !== 'string') throw new Error('播放資料不完整。');
+      if (!/^\/api\/media\?id=\d{1,10}(?:&src=anime1in&m=\d{1,2})?$/.test(data.media) || typeof data.title !== 'string') throw new Error('播放資料不完整。');
       await sync;
       if (cancel.cancelled) return;
       if (data.seriesId && !live.current.seriesId) setSeriesId(String(data.seriesId));
       info.current.title = data.title;
       if (!info.current.seriesTitle) info.current.seriesTitle = seriesTitleOf(data.title);
-      pendingResume.current = store.get(episodeIdOf(data.url)) || null;
+      pendingResume.current = resumeOverride.current || store.get(episodeIdOf(data.url)) || null;
+      resumeOverride.current = null;
       setPlayback(data);
       live.current.playback = data;
       setStatus('ready');
-      setMessage('影片已準備好');
-      v.src = apiUrl(data.media);
+      setMessage(data.source === 'anime1.in' ? '已自動切換至備用片源（Anime1.in）' : '影片已準備好');
+      if (data.source === 'anime1.in') flash('已自動切換至備用片源（Anime1.in）');
+      const mediaHref = apiUrl(data.media);
+      if (data.mediaType === 'hls') {
+        const Hls = getHls();
+        if (Hls && Hls.isSupported && Hls.isSupported()) {
+          const hls = new Hls({ enableWorker: false, lowLatencyMode: false });
+          hlsRef.current = hls;
+          let recoveredMedia = false;
+          hls.on(Hls.Events.ERROR, (_, ev) => {
+            if (cancel.cancelled || !ev || !ev.fatal) return;
+            if (ev.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) { recoveredMedia = true; hls.recoverMediaError(); return; }
+            if (!tryFailover()) {
+              setStatus('error');
+              setError('備用片源未能播放，可按「重新載入」重試。');
+              showOsd(true);
+            }
+          });
+          hls.loadSource(mediaHref);
+          hls.attachMedia(v);
+        } else if (v.canPlayType && v.canPlayType('application/vnd.apple.mpegurl')) {
+          v.src = mediaHref;
+          v.load();
+        } else {
+          throw new Error('此電視不支援 HLS 備用片源播放。');
+        }
+      } else {
+        v.src = mediaHref;
+        v.load();
+      }
       v.playbackRate = rate;
-      v.load();
       if (danmaku.current) void danmaku.current.open({ episodeId: episodeIdOf(data.url), title: data.title, seriesTitle: info.current.seriesTitle, seriesId: data.seriesId || live.current.seriesId });
       report();
       if (autoplayNext.current) {
@@ -167,7 +236,7 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
       setSourceDown(!!e.sourceDown);
       showOsd(true);
     }).then(() => clearTimeout(slow));
-    return () => { cancel.cancel(); clearTimeout(slow); };
+    return () => { cancel.cancel(); clearTimeout(slow); destroyHls(); };
   }, [episodeId, reload.n]);
 
   // ---------- wait for the source site to come back ----------
@@ -183,7 +252,7 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
         if (cancel.cancelled) return;
         if (!r.json || r.data.sourceDown) { again(); return; }
         autoplayNext.current = true;
-        setReload(x => ({ n: x.n + 1, refresh: false }));
+        setReload(x => ({ n: x.n + 1, refresh: false, fallback: false, mirror: 0, notice: '' }));
       }).catch(e => { if (!isCancel(e)) again(); });
     }
     setWaiting(true);
@@ -223,7 +292,8 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
         else { setStatus('ended'); showOsd(true); }
       }),
       on('error', () => {
-        if (!v.getAttribute('src') || !live.current.playback) return;
+        if ((!v.getAttribute('src') && !hlsRef.current) || !live.current.playback) return;
+        if (tryFailover()) return;
         const code = v.error && v.error.code;
         setStatus('error');
         setError('影片未能播放（' + (code || '未知') + '），可按「重新載入」更新播放連線。' + (code === 4 ? ' 電視可能無法解碼這一集的片源格式。' : ''));
@@ -241,7 +311,7 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
     // Pairing switches the cloud profile: stop, then reload the episode under the new profile.
     const offStore = store.subscribe(kind => {
       if (kind === 'profile-changing') { if (danmaku.current) danmaku.current.stop(); saveProgress(); armed.current = false; v.pause(); lastRecorded.current = ''; }
-      if ((kind === 'profile-changed' || kind === 'playback-resume') && live.current.playback) { autoplayNext.current = false; setReload(r => ({ n: r.n + 1, refresh: false })); }
+      if ((kind === 'profile-changed' || kind === 'playback-resume') && live.current.playback) { autoplayNext.current = false; setReload(r => ({ n: r.n + 1, refresh: false, fallback: false, mirror: 0, notice: '' })); }
     });
     return () => {
       saveProgress();
@@ -251,6 +321,7 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
       document.removeEventListener('visibilitychange', onHide);
       clearTimeout(osdTimer.current); clearTimeout(seekTimer.current); clearTimeout(noticeTimer.current);
       danmaku.current.destroy(); danmaku.current = null;
+      destroyHls();
       try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {}
       setScreenSaver(true);
       remote.setPlaying(null);
@@ -295,8 +366,10 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
     setEpisodeId(String(id));
   }
   function reloadEpisode() {
+    failoverTried.current = false;
+    resumeOverride.current = null;
     autoplayNext.current = true;
-    setReload(r => ({ n: r.n + 1, refresh: true }));
+    setReload(r => ({ n: r.n + 1, refresh: true, fallback: false, mirror: 0, notice: '' }));
   }
   function changeRate(r) {
     setRate(r);
@@ -427,6 +500,7 @@ export function Player({ episodeId: startId, seriesId: startSeries, seriesTitle:
           {status === 'playing' ? '播放中' : status === 'paused' ? '已暫停' : status === 'ended' ? '本集播放完畢' : status === 'ready' ? '影片已準備好' : status === 'error' ? '未能載入' : '準備中'}
           {episodes.length ? ' · ' + (current ? current.label : '') + ' / 共 ' + episodes.length + ' 集' : ''}
           {rate !== 1 ? ' · ' + rate + '×' : ''}
+          {playback && playback.source === 'anime1.in' ? ' · 備用片源 Anime1.in' : ''}
           {dm && !dm.enabled ? ' · 彈幕已關閉' : ''}
         </div>
       </div>

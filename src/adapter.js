@@ -1,5 +1,7 @@
 // Source adapter for janime.cc (簡愛動漫): reads its public series pages and streams their MP4s.
+// Automatically falls back to anime1.in when the primary source cannot serve an episode.
 // No upstream scripts execute, and no account or secret is needed.
+import { resolveAnime1InEpisode, listAnime1InSeriesEpisodes, streamAnime1InMedia, anime1InSeedItem } from './anime1-in.js';
 export class PlaybackError extends Error {
     constructor(message, status = 502) { super(message); this.status = status; }
 }
@@ -68,7 +70,7 @@ export function episodeUrl(input) {
         throw new PlaybackError("請使用單集網址，而非首頁或分類頁面。", 400);
     return "https://anime1.me/" + Number(u.pathname.split("/")[1]);
 }
-// Only janime's own MP4 hosts (stream.janime.cc and siblings) are streamed.
+// Only janime's own MP4 hosts (stream.janime.cc, its R2 host stream.107717.xyz, and siblings) are streamed.
 export function mediaUrl(input) {
     let u;
     try {
@@ -77,7 +79,7 @@ export function mediaUrl(input) {
     catch {
         throw new PlaybackError("原站回傳的影片網址無效。");
     }
-    if (u.protocol !== "https:" || !/^[a-z0-9-]+\.janime\.cc$/.test(u.hostname) || u.port || u.username || u.password || !/^\/[A-Za-z0-9_\-/.]+$/.test(u.pathname) || u.pathname.includes("..") || u.search || u.hash)
+    if (u.protocol !== "https:" || !/^[a-z0-9-]+\.(?:janime\.cc|107717\.xyz)$/.test(u.hostname) || u.port || u.username || u.password || !/^\/[A-Za-z0-9_\-/.]+$/.test(u.pathname) || u.pathname.includes("..") || u.search || u.hash)
         throw new PlaybackError("原站影片格式或伺服器已變更，暫未支援。");
     return u.href;
 }
@@ -91,10 +93,11 @@ export function plainText(html) {
     }).replace(/\s+/g, " ").trim().slice(0, 350);
 }
 export async function upstream(url, init = {}) {
+    const { timeout = 35000, ...fetchInit } = init;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 35000);
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
-        return await fetch(url, { ...init, redirect: "manual", signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal, headers: { "User-Agent": UA, ...Object.fromEntries(new Headers(init.headers)) } });
+        return await fetch(url, { ...fetchInit, redirect: "manual", signal: fetchInit.signal ? AbortSignal.any([controller.signal, fetchInit.signal]) : controller.signal, headers: { "User-Agent": UA, ...Object.fromEntries(new Headers(fetchInit.headers)) } });
     }
     catch {
         throw new PlaybackError("原站連線逾時或暫時無法連接，請稍後重試。", 504);
@@ -212,21 +215,24 @@ export function playerProps(html) {
     throw new PlaybackError("原站播放資料無法解析。");
 }
 // Traditional-Chinese subtitles first (as Anime1 had), then Simplified, then anything else.
+// Within the same language, prefer R2 hosts (stream.107717.xyz) over stream.janime.cc.
 function playableMp4(episode) {
     const candidates = [];
-    for (const group of Object.values(episode.sources && typeof episode.sources === "object" ? episode.sources : {}))
+    for (const [name, group] of Object.entries(episode.sources && typeof episode.sources === "object" ? episode.sources : {}))
         if (Array.isArray(group))
-            candidates.push(...group);
-    candidates.push({ url: episode.url, type: episode.type, lang: "" });
-    const rank = lang => lang === "cht" ? 0 : lang === "chs" ? 1 : 2;
+            for (const entry of group) candidates.push({ ...entry, _group: name });
+    candidates.push({ url: episode.url, type: episode.type, lang: "", _group: "" });
+    const langRank = lang => lang === "cht" ? 0 : lang === "chs" ? 1 : 2;
+    const hostRank = (group, href) => group === "r2" || href.includes(".107717.xyz/") ? 0 : 1;
     const usable = candidates.filter(s => s && s.type === "mp4" && typeof s.url === "string").map(s => {
         try {
-            return { url: mediaUrl(s.url), rank: rank(s.lang) };
+            const href = mediaUrl(s.url);
+            return { url: href, langRank: langRank(s.lang), hostRank: hostRank(s._group, href) };
         }
         catch {
             return null;
         }
-    }).filter(Boolean).sort((a, b) => a.rank - b.rank);
+    }).filter(Boolean).sort((a, b) => a.langRank - b.langRank || a.hostRank - b.hostRank);
     return usable[0]?.url || null;
 }
 function labelFor(slug) {
@@ -317,9 +323,27 @@ async function getSession(input, refresh = false) {
     pending.set(url, promise);
     return promise;
 }
-export async function resolveEpisode(input, refresh = false) {
-    const session = await getSession(input, refresh);
-    return { url: session.pageUrl, title: session.title, seriesId: session.seriesId, media: "/api/media?id=" + new URL(session.pageUrl).pathname.slice(1), previous: session.previous, next: session.next, sourceUrl: session.sourceUrl };
+export async function resolveEpisode(input, refresh = false, options = {}) {
+    const url = episodeUrl(input);
+    const { fallback = false, mirror = 0, env = {}, item = null } = options || {};
+    if (!Number.isInteger(mirror) || mirror < 0 || mirror > 9)
+        throw new PlaybackError("分流編號無效。", 400);
+    const { series } = episodeParts(url);
+    const fallbackItem = item || anime1InSeedItem(series);
+    if (fallback) {
+        return resolveAnime1InEpisode(url, { item: fallbackItem, env, refresh, mirror });
+    }
+    try {
+        const session = await getSession(url, refresh);
+        return { url: session.pageUrl, title: session.title, seriesId: session.seriesId, media: "/api/media?id=" + new URL(session.pageUrl).pathname.slice(1), mediaType: "mp4", source: "janime.cc", previous: session.previous, next: session.next, sourceUrl: session.sourceUrl };
+    } catch (primaryError) {
+        if (!fallbackItem) throw primaryError;
+        try {
+            return await resolveAnime1InEpisode(url, { item: fallbackItem, env, refresh, mirror });
+        } catch {
+            throw primaryError;
+        }
+    }
 }
 async function loadSession(url, signal, refresh) {
     const { series, key } = episodeParts(url);
@@ -335,19 +359,33 @@ async function loadSession(url, signal, refresh) {
 }
 // ---------- episode lists ----------
 // janime lists a whole series on one page, so there is never a second page.
-export async function listSeriesEpisodes(id, title, page = 1) {
+export async function listSeriesEpisodes(id, title, page = 1, options = {}) {
     if (!/^\d{1,10}$/.test(String(id)) || !Number.isInteger(page) || page < 1 || page > 100) throw new PlaybackError('動畫編號或頁碼無效。', 400);
     if (page > 1) throw new PlaybackError('沒有更多集數。', 404);
-    const data = await loadSeriesPage(Number(id));
-    return { title: title || data.title, episodes: data.episodes.map(e => ({ url: e.url, title: e.title, label: e.label })), nextPage: null, airing: data.airing };
+    try {
+        const data = await loadSeriesPage(Number(id));
+        return { title: title || data.title, episodes: data.episodes.map(e => ({ url: e.url, title: e.title, label: e.label })), nextPage: null, airing: data.airing };
+    } catch (primaryError) {
+        const fallbackItem = options?.item || anime1InSeedItem(Number(id));
+        if (!fallbackItem) throw primaryError;
+        try {
+            return await listAnime1InSeriesEpisodes(id, title, page, { item: fallbackItem, env: options?.env || {} });
+        } catch {
+            throw primaryError;
+        }
+    }
 }
-export async function listEpisodes(input, page = 1) {
+export async function listEpisodes(input, page = 1, options = {}) {
     if (!Number.isInteger(page) || page < 1 || page > 100) throw new PlaybackError('集數列表頁碼無效。', 400);
     const { series } = episodeParts(input);
-    return listSeriesEpisodes(series, null, page);
+    return listSeriesEpisodes(series, null, page, options);
 }
-export async function streamMedia(request) {
-    const id = new URL(request.url).searchParams.get("id") || "";
+export async function streamMedia(request, env = {}, item = null) {
+    const u = new URL(request.url);
+    const src = u.searchParams.get("src");
+    if (src === "anime1in") return streamAnime1InMedia(request, env, item);
+    if (src != null) throw new PlaybackError("不支援此片源參數。", 400);
+    const id = u.searchParams.get("id") || "";
     if (!/^\d{1,10}$/.test(id)) throw new PlaybackError("影片編號無效。", 400);
     const range = request.headers.get("Range");
     if (range && (!/^bytes=(?:\d+-\d*|-\d+)$/.test(range) || range.length > 80))
@@ -356,13 +394,13 @@ export async function streamMedia(request) {
     const headers = new Headers({ Referer: SOURCE + "/" });
     if (range)
         headers.set("Range", range);
-    let response = await upstream(ticket.url, { method: request.method === "HEAD" ? "HEAD" : "GET", headers });
+    let response = await upstream(ticket.url, { method: request.method === "HEAD" ? "HEAD" : "GET", headers, timeout: 12000 });
     for (let hops = 0; [301, 302, 303, 307, 308].includes(response.status) && hops < 2; hops++) {
         const next = new URL(response.headers.get("Location") || "", ticket.url);
         void response.body?.cancel();
         if (next.protocol !== "https:" || next.port || next.username || next.password)
             throw new PlaybackError("影片伺服器轉址無效。");
-        response = await upstream(next.href, { method: request.method === "HEAD" ? "HEAD" : "GET", headers });
+        response = await upstream(next.href, { method: request.method === "HEAD" ? "HEAD" : "GET", headers, timeout: 12000 });
     }
     const output = new Headers({ "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": tvAppRequest(request) ? "cross-origin" : "same-origin" });
     if (response.status === 416) {

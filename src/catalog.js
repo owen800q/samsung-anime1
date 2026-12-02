@@ -160,11 +160,17 @@ export async function catalogueMetadata(ids) {
   await Promise.all(Array.from({length:Math.min(3,requested.length)},async()=>{while(cursor<requested.length){const id=requested[cursor++];try{const item=byId.get(id);const data=item?await subjectMetadata(item,requested.length===1):null;if(data)delete data.image;details[id]=data;}catch{details[id]=null;}}}));
   return {details};
 }
-export async function catalogueSeries(id, page) {
+export function cachedCatalogueItem(id) {
+  const num = Number(id);
+  if (!Number.isSafeInteger(num) || num < 1) return null;
+  const live = catalogueSnapshot?.value.items.find(x => x.id === num);
+  return live || null;
+}
+export async function catalogueSeries(id, page, env = {}) {
   if(!/^\d{1,10}$/.test(id||''))throw new PlaybackError('動畫編號無效。',400);
   const {items}=await catalogueIndex();const item=items.find(x=>x.id===Number(id));
   if(!item)throw new PlaybackError('Anime1 目錄沒有這套動畫。',404);
-  return listSeriesEpisodes(item.id,item.title,page);
+  return listSeriesEpisodes(item.id,item.title,page,{item,env});
 }
 // lookup: search Bangumi for an unmapped title. Exact Traditional/Simplified matches need no matcher secret.
 export async function catalogueItem(id, env = {}, lookup = matcherConfigured(env)) {

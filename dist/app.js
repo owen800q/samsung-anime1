@@ -12,10 +12,48 @@
   else desktopPlayer.addListener(resizePlayer);
   let selectedSeries=null,selectedTitle='',watchArmed=false,pendingResume=null,lastSavedAt=0,lastRecorded='';
   const video = $('video'); let playback = null; let request = null; let generation = 0; let requestedUrl = '';
+  let hls = null; let failoverAttempted = false;
   let busy = false; let catalog = null; let listRequest = null; let listGeneration = 0; let listInput = ''; let retryPage = 1;
   const status = text => { $('status').textContent = text; };
   const error = text => { $('error').textContent = text; $('error').hidden = !text; };
   const episodeId=url=>String(url||'').match(/\/(\d+)\/?$/)?.[1];
+  function destroyHls(){if(hls){try{hls.destroy();}catch{}hls=null;}}
+  function failoverMedia(expectedGen){
+    if(expectedGen!==generation||!playback||$('watch-player').hidden)return false;
+    const resumeAt=Number.isFinite(video.currentTime)&&video.currentTime>1?video.currentTime:null;
+    const autoPlay=!video.paused||watchArmed;
+    if(playback.source!=='anime1.in'&&!failoverAttempted){
+      failoverAttempted=true;
+      void prepare(playback.url,false,{seriesId:playback.seriesId||selectedSeries,seriesTitle:selectedTitle,route:false,fallback:true,mirror:0,autoPlay,resumeAt,failoverNotice:'原片源無法播放，正在自動切換至備用片源（Anime1.in）…'});
+      return true;
+    }
+    if(playback.source==='anime1.in'&&Number.isInteger(playback.mirror)&&Number.isInteger(playback.mirrors)&&playback.mirror+1<playback.mirrors){
+      void prepare(playback.url,false,{seriesId:playback.seriesId||selectedSeries,seriesTitle:selectedTitle,route:false,fallback:true,mirror:playback.mirror+1,autoPlay,resumeAt,failoverNotice:'目前分流無法播放，正在自動切換至其他分流…'});
+      return true;
+    }
+    return false;
+  }
+  function attachMedia(data,id){
+    destroyHls();
+    if(data.mediaType==='hls'){
+      if(window.Hls?.isSupported()){
+        hls=new window.Hls({enableWorker:false,lowLatencyMode:false});
+        let recoveredMedia=false;
+        hls.on(window.Hls.Events.ERROR,(_,ev)=>{
+          if(id!==generation||!ev?.fatal)return;
+          if(ev.type===window.Hls.ErrorTypes.MEDIA_ERROR&&!recoveredMedia){recoveredMedia=true;hls.recoverMediaError();return;}
+          if(!failoverMedia(id)){status('播放失敗');error('備用片源未能播放，可按「重新載入」重試。');}
+        });
+        hls.loadSource(data.media);hls.attachMedia(video);
+      }else if(video.canPlayType('application/vnd.apple.mpegurl')){
+        video.src=data.media;video.load();
+      }else{
+        status('未能播放');error('此瀏覽器不支援 HLS 備用片源播放。');
+      }
+      return;
+    }
+    video.src=data.media;video.load();
+  }
   function saveProgress(){
     if(!playback||!watchArmed||pendingResume||!Number.isFinite(video.duration)||video.duration<=0)return;
     lastSavedAt=Date.now();
@@ -29,7 +67,7 @@
     video.currentTime=saved.completed?0:Math.min(saved.position,Math.max(0,video.duration-0.25));
     $('resume-status').hidden=false;$('resume-status').textContent=saved.completed?'本集已看完，從頭播放。':'已接續上次進度 '+S.time(video.currentTime);
   }
-  function stop(){void window.TVPlayer?.leave();window.TVDanmaku?.stop();saveProgress();watchArmed=false;pendingResume=null;generation++;request?.abort();video.pause();controls(false);report(true);}
+  function stop(){void window.TVPlayer?.leave();window.TVDanmaku?.stop();saveProgress();destroyHls();watchArmed=false;pendingResume=null;generation++;request?.abort();video.pause();controls(false);report(true);}
   // What this screen is playing, for phones controlling it (remote.js throttles delivery).
   function report(cleared=false){
     const live=!cleared&&playback&&!$('watch-player').hidden;
@@ -111,7 +149,8 @@
     }
   }
   async function prepare(url, refresh = false, opts = {}) {
-    window.TVDanmaku?.stop();saveProgress();watchArmed=false;pendingResume=null;requestedUrl=url;
+    window.TVDanmaku?.stop();saveProgress();destroyHls();watchArmed=false;pendingResume=null;requestedUrl=url;
+    if(!opts.fallback)failoverAttempted=false;
     placeWatchEpisodes();
     $('episode-picker').hidden=false;
     if(opts.seriesId!==undefined){selectedSeries=opts.seriesId;selectedTitle=opts.seriesTitle||S.get(episodeId(url))?.seriesTitle||'';}
@@ -124,29 +163,35 @@
     const signal = request.signal;
     video.pause(); video.removeAttribute('src'); video.load(); playback = null;
     $('play').textContent = '▶ 播放'; controls(true); error(''); $('empty').hidden = false;
-    $('empty-title').textContent = '正在準備你的影片'; $('empty-description').textContent = '取得播放資料';
+    $('empty-title').textContent = opts.fallback ? '正在切換備用片源' : '正在準備你的影片';
+    $('empty-description').textContent = opts.failoverNotice || '取得播放資料';
     $('title').textContent = '準備影片中'; $('source').hidden = true; $('episode-nav').hidden = true;
-    status('正在準備影片…');
+    status(opts.failoverNotice || '正在準備影片…');
     const sync=S.refresh();
     const slow=setTimeout(()=>{if(id===generation)status('原站回應較慢，仍在取得播放資料…');},12000);
     const timeout=setTimeout(()=>request?.signal===signal&&request.abort('timeout'),65000);
     markEpisode(); void loadEpisodes(url);
     if(desktopPlayer.matches)$('screen').scrollIntoView({block:'start'});
     try {
-      const response = await fetch('/api/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, refresh }), signal });
+      const payloadBody = { url, refresh, ...(opts.fallback ? { fallback: true } : {}), ...(Number.isInteger(opts.mirror) && opts.mirror > 0 ? { mirror: opts.mirror } : {}) };
+      const response = await fetch('/api/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payloadBody), signal });
       if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('播放服務未能回應，請稍後重試。');
       const data = await response.json(); if (!response.ok) throw new Error(data.error || '未能準備影片。');
-      if (!/^\/api\/media\?id=\d{1,10}$/.test(data.media) || typeof data.title !== 'string') throw new Error('播放資料不完整。');
+      if (!/^\/api\/media\?id=\d{1,10}(?:&src=anime1in&m=\d{1,2})?$/.test(data.media) || typeof data.title !== 'string') throw new Error('播放資料不完整。');
       await sync;if (id !== generation) return;
       selectedSeries=data.seriesId||selectedSeries;
       const p=S.route();if(selectedSeries&&p.get('view')==='watch'){p.set('series',selectedSeries);S.navigate(p,true);}
-      pendingResume=S.get(episodeId(data.url))||null;
-      playback = data; video.src = data.media; video.load(); $('empty').hidden = true;
+      pendingResume=opts.resumeAt>0?{position:opts.resumeAt,completed:false}:(S.get(episodeId(data.url))||null);
+      playback = data; attachMedia(data, id); $('empty').hidden = true;
       markEpisode();
       window.TVDanmaku?.open({episodeId:episodeId(data.url),title:data.title,seriesTitle:selectedTitle||data.title.replace(/\s*\[[^\]]+\]\s*$/,''),seriesId:selectedSeries});
-      $('title').textContent = data.title; $('source').href = data.sourceUrl || data.url; $('source').hidden = false;
-      $('episode-nav').hidden = !(data.previous || data.next); status('影片已準備好，請按播放');
+      $('title').textContent = data.title; $('source').href = data.sourceUrl || data.url;
+      $('source').textContent = data.source === 'anime1.in' ? '原網頁（Anime1.in）↗' : '原網頁 ↗';
+      $('source').hidden = false;
+      $('episode-nav').hidden = !(data.previous || data.next);
+      status(data.source === 'anime1.in' ? '已自動切換至備用片源（Anime1.in），請按播放' : '影片已準備好，請按播放');
       $('play').disabled = false; $('play').focus(); report();
+      if(opts.autoPlay)video.play().catch(()=>{});
       return { state: 'ready', title: data.title, url: data.url };
     } catch (e) {
       if (signal.aborted&&signal.reason!=='timeout') return;
@@ -158,7 +203,7 @@
   async function toggle() {
     if (!playback||$('watch-player').hidden) return;
     if (!video.paused) { video.pause(); return; }
-    try { await video.play(); } catch (e) { error(e.name === 'NotAllowedError' ? '請再按一次播放鍵，允許電視開始播放。' : '電視未能開始播放，可按「重新載入」更新影片連線。'); }
+    try { await video.play(); } catch (e) { if (e.name !== 'NotAllowedError' && e.name !== 'AbortError' && failoverMedia(generation)) return; error(e.name === 'NotAllowedError' ? '請再按一次播放鍵，允許電視開始播放。' : '電視未能開始播放，可按「重新載入」更新影片連線。'); }
   }
   async function remotePlay(url,opts){const result=await prepare(url,false,opts);if(result?.state==='ready'&&video.paused)await toggle();}
   $('episodes-retry').addEventListener('click', () => void loadEpisodes(listInput, retryPage, true));
@@ -172,7 +217,7 @@
   video.addEventListener('waiting', () => { if (playback) status('緩衝中…'); });
   video.addEventListener('canplay', () => { if (playback) status(video.paused ? '可以播放' : '播放中'); });
   video.addEventListener('ended', () => { saveProgress();status('本集播放完畢'); $('play').textContent = '▶ 播放'; report(); });
-  video.addEventListener('error', () => { if (playback) { status('播放失敗'); error('影片未能播放（' + (video.error?.code || '未知') + '），可按「重新載入」更新播放連線。'); } });
+  video.addEventListener('error', () => { if (playback && !failoverMedia(generation)) { status('播放失敗'); error('影片未能播放（' + (video.error?.code || '未知') + '），可按「重新載入」更新播放連線。'); } });
   video.addEventListener('loadedmetadata',restorePosition);
   video.addEventListener('durationchange',restorePosition);
   video.addEventListener('timeupdate',()=>{if(Date.now()-lastSavedAt>=15000)saveProgress();report();});

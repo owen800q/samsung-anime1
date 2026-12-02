@@ -1,6 +1,6 @@
 import { searchDanmaku, resolveDanmaku, getDanmaku, dandanConfigured, matchDandanplay, fallbackDanmaku } from './danmaku-server.js';
-import { resolveEpisode, streamMedia, listEpisodes, errorResponse, PlaybackError, allowedCaller, tvAppRequest } from './adapter.js';
-import { browseCatalogue, catalogueMetadata, catalogueSeries, catalogueCover, catalogueItem, catalogueComments, useCatalogueStore, searchEpisodes } from './catalog.js';
+import { resolveEpisode, streamMedia, listEpisodes, errorResponse, PlaybackError, allowedCaller, tvAppRequest, episodeParts } from './adapter.js';
+import { browseCatalogue, catalogueMetadata, catalogueSeries, catalogueCover, catalogueItem, catalogueComments, useCatalogueStore, searchEpisodes, cachedCatalogueItem } from './catalog.js';
 import { historyRoute } from './sync-server.js';
 import { pairingRoute } from './pairing-server.js';
 import { remoteRoute } from './remote-server.js';
@@ -64,15 +64,27 @@ async function route(request, env, url) {
       if (request.method === 'GET' && url.pathname === '/api/catalog-item') return Response.json(await catalogueItem(url.searchParams.get('id'),...url.searchParams.get('match')==='1'?[env,true]:[{},false]),{headers:{'Cache-Control':'no-store'}});
       if (request.method === 'GET' && url.pathname === '/api/comments') return Response.json(await catalogueComments(url.searchParams.get('id'),Number(url.searchParams.get('page')||1),env),{headers:{'Cache-Control':'no-store'}});
       if (request.method === 'GET' && url.pathname === '/api/metadata') return Response.json(await catalogueMetadata(url.searchParams.get('ids')),{headers:{'Cache-Control':'no-store'}});
-      if (request.method === 'GET' && url.pathname === '/api/series') return Response.json(await catalogueSeries(url.searchParams.get('id'),Number(url.searchParams.get('page')||1)),{headers:{'Cache-Control':'no-store'}});
+      if (request.method === 'GET' && url.pathname === '/api/series') return Response.json(await catalogueSeries(url.searchParams.get('id'),Number(url.searchParams.get('page')||1),env),{headers:{'Cache-Control':'no-store'}});
       if (request.method === 'GET' && url.pathname === '/api/cover') return await catalogueCover(url.searchParams.get('id'));
       if (url.pathname === '/api/resolve' && request.method === 'POST') {
         const body = await requestJson(request);
-        return Response.json(await resolveEpisode(body?.url, body?.refresh === true), { headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+        let item = null;
+        try { item = cachedCatalogueItem(episodeParts(body?.url).series); } catch {}
+        const mirror = body?.mirror === undefined ? 0 : body.mirror;
+        return Response.json(await resolveEpisode(body?.url, body?.refresh === true, { fallback: body?.fallback === true, mirror, env, item }), { headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
       }
       if (url.pathname === '/api/search' && request.method === 'GET') return Response.json(await searchEpisodes(url.searchParams.get('q') || ''), { headers: { 'Cache-Control': 'no-store' } });
-      if (url.pathname === '/api/episodes' && request.method === 'GET') return Response.json(await listEpisodes(url.searchParams.get('url'), Number(url.searchParams.get('page') || 1)), { headers: { 'Cache-Control': 'no-store' } });
-      if (url.pathname === '/api/media' && ['GET', 'HEAD'].includes(request.method)) return await streamMedia(request);
+      if (url.pathname === '/api/episodes' && request.method === 'GET') {
+        const epParam = url.searchParams.get('url');
+        let item = null;
+        try { item = cachedCatalogueItem(episodeParts(epParam).series); } catch {}
+        return Response.json(await listEpisodes(epParam, Number(url.searchParams.get('page') || 1), { env, item }), { headers: { 'Cache-Control': 'no-store' } });
+      }
+      if (url.pathname === '/api/media' && ['GET', 'HEAD'].includes(request.method)) {
+        const idParam = url.searchParams.get('id') || '';
+        const item = /^\d{4,10}$/.test(idParam) ? cachedCatalogueItem(Math.floor(Number(idParam) / 1000)) : null;
+        return await streamMedia(request, env, item);
+      }
       return Response.json({ error: '找不到此功能或不支援此請求方式。' }, { status: 404 });
     } catch (error) { return errorResponse(error); }
 }
