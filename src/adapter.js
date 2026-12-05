@@ -25,7 +25,7 @@ export function allowedCaller(request) {
     return !((origin && origin !== new URL(request.url).origin) || request.headers.get("sec-fetch-site") === "cross-site");
 }
 const decoder = new TextDecoder();
-const UA = "Mozilla/5.0 Anime1TV/1.0";
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // The source moved from anime1.me to janime.cc. Every client (TV app, website, phone remote,
 // saved history) names an episode by the handle https://anime1.me/<n>, so that handle stays:
 // n = janime series ID × 1000 + episode key. The key is the episode number for whole numbers
@@ -165,7 +165,7 @@ function checkStatus(r, stage) {
         error.sourceDown = true;
         throw error;
     }
-    throw new PlaybackError(`${stage}失敗（原站 ${r.status}）。${r.status === 403 ? "原站拒絕此部署的連線，並非電視設定問題。" : "請稍後重試。"}`);
+    throw new PlaybackError(`${stage}失敗（原站 ${r.status}）。${[401, 403].includes(r.status) ? "原站拒絕此部署的連線，並非電視設定問題。" : "請稍後重試。"}`);
 }
 // ---------- janime series pages ----------
 // A series page (/zh-tw/watch/<id>) server-renders its player with every episode and its
@@ -285,7 +285,7 @@ export async function loadSeriesPage(seriesId, { refresh = false, signal } = {})
     if (seriesPending.has(id))
         return seriesPending.get(id);
     const promise = (async () => {
-        const page = await upstreamPatient(SOURCE + "/zh-tw/watch/" + id, { signal });
+        const page = await upstreamPatient(SOURCE + "/zh-tw/watch/" + id, { signal, headers: { Referer: SOURCE + "/" } });
         if (page.status === 404) {
             void page.body?.cancel();
             throw new PlaybackError("原站找不到這套動畫，可能已下架。", 404);
